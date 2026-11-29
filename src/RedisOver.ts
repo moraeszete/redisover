@@ -1,24 +1,65 @@
 import Redis, { RedisOptions } from "ioredis";
+import { randomBytes } from "crypto";
 //const redis = new RedisOver({ host: '127.0.0.1', port: 6379 }, 'myApp');
+
+/** Reserved key segment for `getOrSet` stampede locks: `<prefix>:__redisover_lock__:<key>`. */
+const LOCK_SEGMENT = '__redisover_lock__';
+
+/** Deletes the lock only if it still holds our token (never removes another holder's lock). */
+const RELEASE_LOCK_SCRIPT = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`;
+
+const DEFAULT_LOCK_TIMEOUT_MS = 10000;
+const DEFAULT_POLL_INTERVAL_MS = 50;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const positiveOr = (value: number | undefined, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
 
 export class RedisOver {
   private client: Redis;
   private prefix?: string;
   private logging: boolean;
 
+  /**
+   * Creates the instance and opens **one new connection** to Redis.
+   *
+   * Create **one RedisOver per process** (per prefix) and reuse it everywhere — e.g. export it from a
+   * singleton module. Never create one per request/job: every `new RedisOver()` opens another TCP
+   * connection, and with several app instances (processes/pods) sharing one Redis that quickly
+   * exhausts `maxclients`.
+   *
+   * ```ts
+   * // redis.ts — imported everywhere, created once per process
+   * export const redis = new RedisOver({ url: process.env.REDIS_URL, prefix: 'my-app' });
+   * ```
+   *
+   * @param config.options - Any ioredis option (`tls`, `retryStrategy`, `connectTimeout`, ...), passed through.
+   *   `port`/`db` are normalized to numbers (defaults `6379` and `0`).
+   * @param config.url - Optional `redis://` / `rediss://` URL. URL values take precedence over `options`.
+   * @param config.prefix - Namespace for every key of this instance (`<prefix>:<key>`).
+   * @param config.logging - Logs diagnostics to `console.error`.
+   */
   constructor(config?: RedisOverConstructor) {
-    const raw = config?.options || {};
-    
+    const raw: RedisOptions = config?.options || {};
+
+    // Pass every ioredis option through (tls, retryStrategy, connectTimeout, ...),
+    // keeping the historical normalizations on top.
     const options: RedisOptions = {
+      ...raw,
       username: raw.username?.toString() || undefined,
       password: raw.password?.toString() || undefined,
       host: raw.host?.toString(),
       port: raw.port ? Number(raw.port) : 6379,
       db:  raw.db ? Number(raw.db) : 0,
     }
-    // If a prefix is provided, set it as the key prefix for all operations
-    // options like { host, port, password, db, etc.}
-    this.client = new Redis(options);
+    // ioredis gives the URL precedence over the options object for the same fields.
+    this.client = config?.url ? new Redis(config.url, options) : new Redis(options);
     this.prefix = config?.prefix;
     this.logging = config?.logging ?? false ;
   }
@@ -38,12 +79,49 @@ export class RedisOver {
     return this.prefix ? `${this.prefix}:*` : '*';
   }
 
-  private prefixKey(keys:string | object): any{
+  private flattenKey(keys:string | object): string {
     if(typeof keys === 'object'){
-      keys = Object.entries(keys).map(([key, value]) => `${key}_${value}`).join(':')
+      return Object.entries(keys).map(([key, value]) => `${key}_${value}`).join(':')
     }
-    const fullKey = this.prefix ? `${this.prefix}:${keys}` : keys;
+    return keys;
+  }
+
+  private prefixKey(keys:string | object): any{
+    const flat = this.flattenKey(keys);
+    const fullKey = this.prefix ? `${this.prefix}:${flat}` : flat;
     return fullKey
+  }
+
+  /** Lock key used by `getOrSet({ lock: true })`: `<prefix>:__redisover_lock__:<key>`. */
+  private lockKey(keys:string | object): string {
+    return this.prefixKey(`${LOCK_SEGMENT}:${this.flattenKey(keys)}`);
+  }
+
+  /** True for internal lock keys (hidden from `keys()`). */
+  private isLockKey(fullKey: string): boolean {
+    return fullKey.startsWith(`${LOCK_SEGMENT}:`) || fullKey.includes(`:${LOCK_SEGMENT}:`);
+  }
+
+  /** Reads and parses a cached value. Corrupt JSON counts as a miss. */
+  private async readCached(finalKey: string, logCorrupt: boolean): Promise<SafeParse> {
+    const cached = await this.client.get(finalKey);
+    if (cached === null) return { ok: false, value: null };
+    const parsed = this.safeParse(cached);
+    if (!parsed.ok && logCorrupt) {
+      // Corrupt value: treat as a miss — set() overwrites it
+      console.error(`[RedisOver] Cached value is not valid JSON for key: ${finalKey} — regenerating`);
+    }
+    return parsed;
+  }
+
+  /** Compare-and-delete: releases the lock only if `token` still owns it. Never throws. */
+  private async releaseLock(lockKey: string, token: string): Promise<void> {
+    try {
+      await this.client.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token);
+    } catch (err) {
+      // The lock still expires on its own (PX); don't mask the caller's result/error.
+      if (this.logging) console.error(`[RedisOver] Failed to release lock ${lockKey}:`, err);
+    }
   }
 
   /**
@@ -120,25 +198,76 @@ export class RedisOver {
    *
    * Errors thrown by `fn` propagate to the caller — nothing is cached in that case.
    *
+   * **Stampede protection** (`options.lock: true`, opt-in): on a miss, only the caller that acquires a
+   * distributed lock (`SET <prefix>:__redisover_lock__:<key> <token> NX PX <lockTimeoutMs>`) runs `fn()`;
+   * every other caller — in this or any other process — polls the key until the value appears.
+   * If it does not appear within `waitTimeoutMs`, the waiter runs `fn()` itself (it never blocks forever).
+   * The lock is released with a compare-and-delete script, so a holder never deletes someone else's lock.
+   * If `fn` throws, the lock is released and the error propagates; a waiter may then acquire the lock and retry.
+   *
    * @param key - A string key, or a plain object (flattened).
    * @param fn - Factory that produces the value on cache miss (e.g. an expensive DB query). Only executed when needed.
    * @param ttl - Optional time-to-live in seconds, applied only when the value is created.
+   * @param options - Optional `{ lock, lockTimeoutMs, waitTimeoutMs, pollIntervalMs }`. Without `lock: true` behaves as before.
    * @returns The cached value on hit, or the fresh value produced by `fn` on miss.
    *
+   * @example
+   * const user = await redis.getOrSet(`user:${id}`, () => db.users.find(id), 60, { lock: true });
    */
-  async getOrSet<T = any>(key:string | object, fn: () => Promise<T> | T, ttl?: number): Promise<T> {
+  async getOrSet<T = any>(key:string | object, fn: () => Promise<T> | T, ttl?: number, options?: GetOrSetOptions): Promise<T> {
     const finalKey = this.prefixKey(key);
-    const cached = await this.client.get(finalKey);
+    const cached = await this.readCached(finalKey, true);
+    if (cached.ok) return cached.value as T;
 
-    if (cached !== null) {
-      const parsed = this.safeParse(cached);
-      if (parsed.ok) return parsed.value as T;
+    if (!options?.lock) {
+      const fresh = await fn(); // MISS: run the expensive factory
+      await this.set(key, fresh, ttl);
+      return fresh;
+    }
+    return this.getOrSetLocked(key, finalKey, fn, ttl, options);
+  }
 
-      // Corrupt value: treat as a miss — set() overwrites it below
-      console.error(`[RedisOver] Cached value is not valid JSON for key: ${finalKey} — regenerating`);
+  private async getOrSetLocked<T>(
+    key: string | object,
+    finalKey: string,
+    fn: () => Promise<T> | T,
+    ttl: number | undefined,
+    options: GetOrSetOptions,
+  ): Promise<T> {
+    const lockTimeoutMs = positiveOr(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS);
+    const waitTimeoutMs = positiveOr(options.waitTimeoutMs, lockTimeoutMs);
+    const pollIntervalMs = positiveOr(options.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS);
+    const lockKey = this.lockKey(key);
+    const token = randomBytes(16).toString('hex');
+    const deadline = Date.now() + waitTimeoutMs;
+
+    for (;;) {
+      const acquired = await this.client.set(lockKey, token, 'PX', lockTimeoutMs, 'NX');
+      if (acquired === 'OK') {
+        try {
+          // Another holder may have filled the cache between our read and the acquire.
+          const again = await this.readCached(finalKey, false);
+          if (again.ok) return again.value as T;
+
+          const fresh = await fn();
+          await this.set(key, fresh, ttl);
+          return fresh;
+        } finally {
+          await this.releaseLock(lockKey, token);
+        }
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollIntervalMs, remaining));
+
+      const polled = await this.readCached(finalKey, false);
+      if (polled.ok) return polled.value as T;
     }
 
-    const fresh = await fn(); // MISS: run the expensive factory
+    // Fallback: the holder took too long (or died). Never wait forever — compute it ourselves.
+    if (this.logging) console.error(`[RedisOver] Lock wait timed out for key: ${finalKey} — running fn without the lock`);
+    const fresh = await fn();
     await this.set(key, fresh, ttl);
     return fresh;
   }
@@ -160,6 +289,8 @@ export class RedisOver {
    *
    * Uses non-blocking iteration, deleting in batches.
    * If there is no prefix, this wipes every key in the current DB.
+   * In-flight `getOrSet` locks (`<prefix>:__redisover_lock__:*`) are deleted too; this is harmless
+   * (a waiter may simply acquire a new lock) and they are not counted in the return value.
    *
    * @returns `true` if at least one key was deleted, `false` otherwise.
    */
@@ -169,13 +300,18 @@ export class RedisOver {
     do {
       const [next, batch] = await this.client.scan(cursor, 'MATCH', this.prefixPattern(), 'COUNT', 100);
       cursor = next;
-      if (batch.length > 0) deleted += await this.client.del(...batch);
+      // Lock keys are internal: delete them, but only report user data as "deleted".
+      const data = batch.filter((k) => !this.isLockKey(k));
+      const locks = batch.filter((k) => this.isLockKey(k));
+      if (data.length > 0) deleted += await this.client.del(...data);
+      if (locks.length > 0) await this.client.del(...locks);
     } while (cursor !== '0');
     return deleted > 0;
   }
 
   /**
    * Lists all keys in this instance's namespace (matching `"<prefix>:*"` pattern).
+   * Internal `getOrSet` lock keys (`...:__redisover_lock__:...`) are omitted.
    * @returns An array with every key under the current prefix.
    */
   async keys(): Promise<string[]> {
@@ -184,7 +320,7 @@ export class RedisOver {
     do {
       const [next, batch] = await this.client.scan(cursor, 'MATCH', this.prefixPattern(), 'COUNT', 100);
       cursor = next;
-      found.push(...batch);
+      found.push(...batch.filter((k) => !this.isLockKey(k)));
     } while (cursor !== '0');
     return found;
   }

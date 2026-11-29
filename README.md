@@ -85,16 +85,99 @@ const report = await redis.getOrSet(
 
 If a cached value is not valid JSON, `getOrSet()` treats it as a miss and replaces it with the factory result. Errors thrown by the factory are passed to the caller and are not cached.
 
+## Production: multiple app instances
+
+A typical deployment runs several instances of the same app (4–5 processes or pods) against one Redis container. Three things matter there.
+
+### One RedisOver per process
+
+Every `new RedisOver()` opens a **new connection**. Create it **once per process** (one per prefix) and reuse it — never one per request or job, or each instance will keep opening connections until Redis hits `maxclients`.
+
+```typescript
+// redis.ts — a singleton module: Node caches it, so every import shares one connection
+import { RedisOver } from 'redisover';
+
+export const redis = new RedisOver({
+  url: process.env.REDIS_URL, // e.g. redis://redis:6379/0
+  prefix: 'my-app',
+});
+```
+
+```typescript
+// anywhere else
+import { redis } from './redis';
+
+app.get('/users/:id', async (req, res) => {
+  res.json(await redis.get(`user:${req.params.id}`));
+});
+```
+
+With 5 instances you get 5 connections in total, not one per request. Call `redis._close()` once, on shutdown (e.g. on `SIGTERM`).
+
+### Cache stampede protection: `getOrSet(..., { lock: true })`
+
+On a cache miss, every instance that asks for the same key at the same time would run the factory. Pass `{ lock: true }` as the 4th argument to make only one of them do it:
+
+```typescript
+const report = await redis.getOrSet(
+  'report',
+  () => db.buildExpensiveReport(),
+  3600,
+  { lock: true, lockTimeoutMs: 10_000, waitTimeoutMs: 10_000, pollIntervalMs: 50 },
+);
+```
+
+- The caller that wins `SET <prefix>:__redisover_lock__:<key> <token> NX PX <lockTimeoutMs>` runs `fn`, caches the result and releases the lock with a compare-and-delete Lua script (it never deletes a lock that is no longer its own, e.g. after it expired and someone else took it).
+- The others poll the key every `pollIntervalMs` and return the value as soon as it appears. After `waitTimeoutMs` they run `fn` themselves, so nobody waits forever.
+- If `fn` throws, the lock is released, the error goes to that caller and nothing is cached. A waiting caller may then take the lock and try `fn` again.
+- `lockTimeoutMs` (default `10000`) is the lock's auto-expiry, so a crashed holder cannot block the key. Set it above the usual run time of `fn`. `waitTimeoutMs` defaults to `lockTimeoutMs`.
+
+The lock is **opt-in**. Without the 4th argument, `getOrSet` works as before. Turning it on costs an extra round trip on misses (hits are unchanged), and the per-call option lets you use it only on keys that are expensive to compute.
+
+Lock keys live under the instance's prefix (`<prefix>:__redisover_lock__:<key>`) and expire on their own. `keys()` leaves them out. `clear()` deletes them along with the namespace but doesn't count them in its return value. Don't use `__redisover_lock__` as a key segment yourself.
+
+### Connection options, URL and TLS
+
+Everything in `options` goes to ioredis as-is (`tls`, `retryStrategy`, `connectTimeout`, `maxRetriesPerRequest`, …). Only `port`/`db` get converted to numbers (defaults `6379` and `0`), so values read from env vars work. You can also pass a `url`. `rediss://` turns TLS on, and values in the URL take precedence over the same fields in `options`.
+
+```typescript
+// Managed Redis with TLS
+export const redis = new RedisOver({
+  options: {
+    host: process.env.REDIS_HOST,
+    port: 6380,
+    password: process.env.REDIS_PASSWORD,
+    tls: { servername: process.env.REDIS_HOST },
+    connectTimeout: 5_000,
+    maxRetriesPerRequest: 3,
+    retryStrategy: (times) => Math.min(times * 200, 2_000),
+  },
+  prefix: 'my-app',
+});
+```
+
+The same with a URL:
+
+```typescript
+export const redis = new RedisOver({
+  url: process.env.REDIS_URL, // rediss://default:<password>@my-redis.example.com:6380
+  options: { connectTimeout: 5_000 },
+  prefix: 'my-app',
+});
+```
+
+Use `prefix`, not the ioredis `keyPrefix` option. `keys()`/`clear()` run `SCAN` patterns, and ioredis does not apply `keyPrefix` to those.
+
 ## API
 
 Every method accepts keys as a `string` **or** a plain `object` (flattened into `field_value` segments).
 
 | Method | What it does |
 |---|---|
-| `new RedisOver(config?)` | Connects to Redis. `config.options` accepts [ioredis connection options](https://github.com/luin/ioredis#connect-to-redis); `config.prefix` namespaces this instance's keys; `config.logging` enables a diagnostic when a `set()` is skipped |
+| `new RedisOver(config?)` | Opens **one** connection to Redis (create one per process and reuse it). `config.options` passes any [ioredis option](https://github.com/luin/ioredis#connect-to-redis) through (`tls`, `retryStrategy`, ...); `config.url` accepts `redis://` / `rediss://`; `config.prefix` namespaces this instance's keys; `config.logging` enables diagnostics (skipped `set()`, lock wait timeouts) |
 | `set(key, value, ttl?, onlyIfNew?)` | JSON-serializes and stores a value; `ttl` is in seconds. Overwrites by default; pass `true` for `onlyIfNew` to use Redis `NX`. Returns `'OK'` or `null` if the write was skipped |
 | `get<T>(key)` | Returns the JSON-parsed value (typed as `T`), or `null` if missing or invalid JSON |
-| `getOrSet<T>(key, fn, ttl?)` | Returns a valid cached value, or calls `fn`, caches its result, and returns it. `fn` can be synchronous or asynchronous |
+| `getOrSet<T>(key, fn, ttl?, options?)` | Returns a valid cached value, or calls `fn`, caches its result, and returns it. `fn` can be synchronous or asynchronous. `options.lock: true` makes sure only one caller runs `fn` across all processes on a miss (see [stampede protection](#cache-stampede-protection-getorset--lock-true-)) |
 | `deleteKey(key)` | Deletes one key; returns `true` if it existed |
 | `exists(key)` | Checks whether one key exists |
 | `keys()` | Lists keys matching this instance's namespace |
