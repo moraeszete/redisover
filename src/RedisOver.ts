@@ -346,3 +346,14 @@ export class RedisOver {
     return result > 0;
   }
 }
+
+/**
+ * Type-level mirror of the runtime aliases set in `index.ts` (`RedisOver.RedisOver` and
+ * `RedisOver.default`). Emits no code. It lets every import style resolve to the class as a value and a type:
+ * `import { RedisOver }`, `ns.RedisOver`, `import X = require()` and, without `esModuleInterop`, `import X from`.
+ */
+export declare namespace RedisOver {
+  const _RedisOver: typeof RedisOver;
+  type _RedisOver = RedisOver;
+  export { _RedisOver as RedisOver, _RedisOver as default };
+}

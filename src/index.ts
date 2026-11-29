@@ -1,17 +1,19 @@
-import { RedisOver as RedisOverClass } from './RedisOver';
+import { RedisOver } from './RedisOver';
 import './types/index'
 
-// Export for ESM/TS users
-export const RedisOver = RedisOverClass;
-export default RedisOverClass;
+// `export =` gives TypeScript the real CommonJS shape: `require('redisover')` IS the class.
+// The namespace merged with the class (see RedisOver.ts) types the aliases below, so
+// `import RedisOver from`, `import { RedisOver } from`, `import * as ns from` and
+// `import RedisOver = require()` all work as a value (`new`) and as a type.
+export = RedisOver;
 
-// Export for CommonJS users: `const RedisOver = require('redisover')`.
-// Replacing module.exports drops the named/default exports above, so re-attach them to the class.
-// That way `require('redisover').RedisOver`, `import { RedisOver }` and `import RedisOver` keep working too.
-if (typeof module !== 'undefined') {
-  Object.defineProperty(RedisOverClass, '__esModule', { value: true });
-  module.exports = Object.assign(RedisOverClass, {
-    RedisOver: RedisOverClass,
-    default: RedisOverClass,
-  });
-}
+// Runtime aliases (unchanged since 2.2.0), attached to the class itself because TypeScript emits
+// `module.exports = RedisOver` at the very end of this file.
+Object.defineProperty(RedisOver, '__esModule', { value: true });
+Object.assign(RedisOver, { RedisOver, default: RedisOver });
+
+// Static hints for Node's cjs-module-lexer, which reads these assignments to build the ESM view of
+// this module (`import { RedisOver } from 'redisover'` in .mjs). The object they write to is replaced
+// right after by `export =`; the real values come from the lines above.
+Object.defineProperty(module.exports, '__esModule', { value: true });
+module.exports.RedisOver = RedisOver;

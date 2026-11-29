@@ -21,4 +21,5 @@ All notable changes to `redisover` are documented here. The project follows [sem
 ### Fixed
 
 - CommonJS: `require('redisover').RedisOver` and `.default` were `undefined`, so `import { RedisOver } from 'redisover'` compiled to CommonJS failed with "RedisOver is not a constructor". All import styles now work, and `require('redisover')` still returns the class.
+- TypeScript types: the package is now typed with `export =` plus a namespace merged with the class, which matches the CommonJS runtime. `import X = require('redisover')`, `import { RedisOver }` / `ns.RedisOver` used as a **type** (`let r: RedisOver`) and the default import in ESM files (node16/nodenext `.mts`) used to fail and now compile. Every combination that compiled before still compiles, including without `esModuleInterop` (verified on TS 5.9, 6.0 and 7.0). The runtime is unchanged.
 - Publishing: a `prepack` check blocks `npm pack` / `npm publish` when a local-only `README.local*` file is present, since npm always ships root `README*` files whatever `files` and `.npmignore` say.
