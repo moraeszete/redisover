@@ -45,11 +45,18 @@ Endpoints do app:
 | `GET` | `/items/:id` | `redis.get()` |
 | `DELETE` | `/items/:id` | `redis.deleteKey()` |
 | `GET` | `/keys` | `redis.keys()` (só as chaves deste app) |
-| `GET` | `/report` | `redis.getOrSet()`: 2s na primeira vez, instantâneo depois |
+| `GET` | `/report` | `redis.getOrSet()` com trava (`{ lock: true }`): 2s na primeira vez, instantâneo depois |
+| `GET` | `/report?lock=0` | o mesmo, **sem** trava, para comparar |
+| `DELETE` | `/report` | apaga o relatório do cache para repetir o teste |
 | `GET` | `/healthz` | liveness (o processo está vivo?) |
 | `GET` | `/readyz` | readiness (o Redis responde?) |
 
-Toda resposta inclui `app` e `pod`, para você ver **qual réplica** respondeu.
+Toda resposta inclui `app` e `pod`, para você ver **qual réplica** respondeu. O `/report`
+também diz se **esta** réplica executou a função cara (`computedHere`).
+
+Configuração por variáveis de ambiente: `APP_PREFIX`, e para a conexão `REDIS_URL`
+(`redis://:senha@host:6379`, ou `rediss://` com TLS), que tem prioridade, ou então
+`REDIS_HOST`, `REDIS_PORT` e `REDIS_PASSWORD`.
 
 ---
 
@@ -254,7 +261,22 @@ kubectl rollout status deployment/auth-app -n redisover-demo
 
 E se der errado: `kubectl rollout undo deployment/auth-app -n redisover-demo`.
 
-**7. Um terceiro app sem tocar no código.** Copie `30-billing-app.yaml` para
+**7. Cache stampede entre réplicas.** Com 2 ou mais réplicas e o cache vazio, várias
+requisições simultâneas caem em pods diferentes. Sem trava, **cada uma** roda a função cara;
+com `{ lock: true }` (padrão do `/report`), só uma roda e as outras esperam o valor:
+
+```bash
+kubectl scale deployment auth-app -n redisover-demo --replicas=3
+```
+
+```bash
+kubectl run tmp -n redisover-demo --rm -it --image=curlimages/curl --restart=Never -- sh -c 'for i in 1 2 3 4 5 6; do curl -s auth-app/report & done; wait'
+```
+
+Conte quantas respostas têm `"computedHere":true`: deve ser **1**. Agora apague o cache
+(`curl -X DELETE .../report`) e repita com `auth-app/report?lock=0`: serão **6**.
+
+**8. Um terceiro app sem tocar no código.** Copie `30-billing-app.yaml` para
 `40-orders-app.yaml`, troque `billing-app` por `orders-app` e aplique. Mais um projeto
 dividindo o mesmo Redis, só com configuração.
 

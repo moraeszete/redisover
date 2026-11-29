@@ -10,15 +10,26 @@ const RedisOver = require('redisover');
 const PORT = Number(process.env.PORT || 3000);
 const PREFIX = process.env.APP_PREFIX || 'demo-app';
 
+// ONE RedisOver per process, created at startup and reused by every request.
+// Each `new RedisOver()` opens its own connection to Redis.
+//
+// Connection: REDIS_URL (redis:// or rediss:// for TLS) wins if set;
+// otherwise REDIS_HOST / REDIS_PORT / REDIS_PASSWORD are used.
 const redis = new RedisOver({
+  url: process.env.REDIS_URL || undefined,
   options: {
     host: process.env.REDIS_HOST || 'localhost',
     port: Number(process.env.REDIS_PORT || 6379),
     password: process.env.REDIS_PASSWORD || undefined,
+    // Any ioredis option is passed through (since 2.2.0), e.g. a connect timeout:
+    connectTimeout: 5000,
   },
   prefix: PREFIX,
   logging: true,
 });
+
+// How many times THIS process ran the expensive factory (see /report)
+let factoryRuns = 0;
 
 // Every response says which app and which container answered.
 // In Kubernetes, os.hostname() is the pod name, so you can watch
@@ -41,6 +52,7 @@ function readBody(req) {
 
 // Simulates something slow (a database query, an external API...)
 function slowReport() {
+  factoryRuns += 1;
   return new Promise((resolve) => {
     setTimeout(() => resolve({
       generatedAt: new Date().toISOString(),
@@ -84,10 +96,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     // getOrSet: the first call takes ~2s, the next ones (for 30s) come from Redis.
+    // With several replicas, { lock: true } makes only ONE pod run slowReport()
+    // on a miss; the others wait for the value. Compare with /report?lock=0.
     if (url.pathname === '/report' && req.method === 'GET') {
+      const lock = url.searchParams.get('lock') !== '0';
       const started = Date.now();
-      const report = await redis.getOrSet('report', slowReport, 30);
-      return send(res, 200, { report, tookMs: Date.now() - started });
+      let computedHere = false;
+      const factory = () => { computedHere = true; return slowReport(); };
+      const report = await redis.getOrSet('report', factory, 30, { lock, lockTimeoutMs: 5000 });
+      return send(res, 200, {
+        report,
+        lock,
+        computedHere,
+        factoryRunsInThisPod: factoryRuns,
+        tookMs: Date.now() - started,
+      });
+    }
+
+    // Removes the cached report so you can repeat the stampede experiment.
+    if (url.pathname === '/report' && req.method === 'DELETE') {
+      return send(res, 200, { deleted: await redis.deleteKey('report') });
     }
 
     return send(res, 404, { error: 'not found' });
