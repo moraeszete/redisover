@@ -166,7 +166,7 @@ export const redis = new RedisOver({
 });
 ```
 
-Use `prefix`, not the ioredis `keyPrefix` option. `keys()`/`clear()` run `SCAN` patterns, and ioredis does not apply `keyPrefix` to those.
+The ioredis `keyPrefix` option is **ignored**, with a warning, whether it comes from `options` or from the URL. ioredis doesn't apply it to the `SCAN` patterns used by `keys()`/`clear()`, so use `prefix` instead.
 
 ## API
 
@@ -191,7 +191,7 @@ Every method accepts keys as a `string` **or** a plain `object` (flattened into 
 
 ## Requirements
 
-- Node.js >= 14
+- Node.js >= 20 (required by ioredis 6)
 - Redis >= 5
 
 ## Contributing

@@ -39,7 +39,8 @@ export class RedisOver {
    * export const redis = new RedisOver({ url: process.env.REDIS_URL, prefix: 'my-app' });
    * ```
    *
-   * @param config.options - Any ioredis option (`tls`, `retryStrategy`, `connectTimeout`, ...), passed through.
+   * @param config.options - Any ioredis option (`tls`, `retryStrategy`, `connectTimeout`, ...), passed through
+   *   (except `keyPrefix`, which is ignored with a warning — use `prefix`).
    *   `port`/`db` are normalized to numbers (defaults `6379` and `0`).
    * @param config.url - Optional `redis://` / `rediss://` URL. URL values take precedence over `options`.
    * @param config.prefix - Namespace for every key of this instance (`<prefix>:<key>`).
@@ -60,6 +61,14 @@ export class RedisOver {
     }
     // ioredis gives the URL precedence over the options object for the same fields.
     this.client = config?.url ? new Redis(config.url, options) : new Redis(options);
+
+    // ioredis' keyPrefix is not applied to SCAN patterns, so it would break keys()/clear() and move
+    // existing keys. Versions <= 2.1.0 silently ignored it; keep ignoring it (also when set via the URL).
+    const ignoredKeyPrefix = this.client.options.keyPrefix;
+    if (ignoredKeyPrefix) {
+      this.client.options.keyPrefix = undefined;
+      console.warn(`[RedisOver] ioredis option "keyPrefix" ("${ignoredKeyPrefix}") is ignored; use the RedisOver "prefix" option instead.`);
+    }
     this.prefix = config?.prefix;
     this.logging = config?.logging ?? false ;
   }
