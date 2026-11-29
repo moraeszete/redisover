@@ -8,6 +8,12 @@
 
 Simple, but powerful. Built on top of [ioredis](https://github.com/luin/ioredis).
 
+- **Namespaced keys:** each app gets a `prefix`, and `keys()` / `clear()` only touch that app's keys.
+- **JSON in, JSON out:** `set()` serializes, `get()` parses and validates. Corrupted values come back as `null` instead of throwing.
+- **`getOrSet()` cache helper:** cache-aside in one call, with an optional distributed lock against cache stampedes.
+- **Production-ready connection:** every ioredis option is passed through (TLS, retries, timeouts), and `redis://` / `rediss://` URLs work.
+- **TypeScript first:** typed API with JSDoc, usable from CommonJS, ESM and TypeScript in every import style.
+
 ## The idea
 
 Redis has a single shared keyspace. If two apps use the same key (`user:123`), one overwrites the other.
@@ -34,6 +40,15 @@ await billingRedis.set('user:123', { plan: 'pro' });
 // auth-app:user:123
 // billing-app:user:123
 ```
+
+### Why not just…
+
+| Option | Trade-off |
+|---|---|
+| **One Redis per app** | Full isolation, but N containers to run, monitor and pay for, even when most apps only cache a little. |
+| **Redis logical databases (`SELECT 0..15`)** | Limited to 16 by default, shared memory limits anyway, and not supported by Redis Cluster (it only has db 0). |
+| **ioredis `keyPrefix`** | It prefixes commands but not `SCAN` / `KEYS` patterns, so you can't reliably list or clear "everything of app X". |
+| **RedisOver `prefix`** | One Redis, one database, keys grouped by app, and namespace-aware `keys()` / `clear()`. Combine it with Redis ACLs for enforced isolation (see below). |
 
 ## Install
 
@@ -85,6 +100,21 @@ const report = await redis.getOrSet(
 
 If a cached value is not valid JSON, `getOrSet()` treats it as a miss and replaces it with the factory result. Errors thrown by the factory are passed to the caller and are not cached.
 
+The full flow, including the optional lock described in [Production](#production-multiple-app-instances):
+
+![How getOrSet works](./assets/getOrSet-flowchart.svg)
+
+### What gets stored
+
+Values go through `JSON.stringify` on the way in and `JSON.parse` on the way out, so a few types don't round-trip:
+
+- `Date` comes back as an ISO string. Convert it yourself (`new Date(value)`).
+- `Map` and `Set` become `{}`. Store `[...map]` / `[...set]` instead.
+- `BigInt` throws on serialization. Store it as a string.
+- `undefined` properties and functions are dropped.
+
+TTLs are always in **seconds** (`EX`). A key written without a TTL never expires, so give cache entries a TTL.
+
 ## Production: multiple app instances
 
 A typical deployment runs several instances of the same app (4–5 processes or pods) against one Redis container. Three things matter there.
@@ -116,7 +146,9 @@ With 5 instances you get 5 connections in total, not one per request. Call `redi
 
 ### Cache stampede protection: `getOrSet(..., { lock: true })`
 
-On a cache miss, every instance that asks for the same key at the same time would run the factory. Pass `{ lock: true }` as the 4th argument to make only one of them do it:
+On a cache miss, every instance that asks for the same key at the same time would run the factory. That is a *cache stampede*: right after a deploy, or when a hot key expires, 5 pods run the same expensive query at once. Pass `{ lock: true }` as the 4th argument to make only one of them do it:
+
+![Cache stampede with and without the lock](./assets/stampede.svg)
 
 ```typescript
 const report = await redis.getOrSet(
@@ -167,6 +199,16 @@ export const redis = new RedisOver({
 ```
 
 The ioredis `keyPrefix` option is **ignored**, with a warning, whether it comes from `options` or from the URL. ioredis doesn't apply it to the `SCAN` patterns used by `keys()`/`clear()`, so use `prefix` instead.
+
+### Enforcing the namespace with Redis ACLs
+
+A prefix keeps apps from colliding by accident, but it doesn't stop a misconfigured app from reading another app's keys. If you need that guarantee, give each app its own Redis user (Redis >= 6) restricted to its prefix:
+
+```
+ACL SETUSER auth-app on >strong-password ~auth-app:* +@all -@dangerous +info
+```
+
+Then connect with that user (`options: { username: 'auth-app', password: '…' }` or `redis://auth-app:…@host:6379`). The lock keys (`auth-app:__redisover_lock__:*`) stay under the same prefix, so they're covered too. `getOrSet` with `{ lock: true }` releases the lock with `EVAL`, so the user needs scripting commands (`+@scripting` is included in `+@all`). `+info` keeps the ioredis ready check working, since `INFO` is in `@dangerous`.
 
 ## API
 
