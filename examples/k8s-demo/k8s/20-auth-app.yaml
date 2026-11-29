@@ -1,0 +1,75 @@
+# auth-app: the demo image configured with prefix "auth-app".
+#
+# ConfigMap: non-secret configuration, injected as environment variables.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-app-config
+  namespace: redisover-demo
+data:
+  APP_PREFIX: auth-app
+  REDIS_HOST: redis # the name of the Redis Service (cluster DNS)
+  REDIS_PORT: "6379"
+---
+# Deployment: "keep 2 copies (replicas) of this pod running".
+# If a pod dies, Kubernetes creates another one automatically.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-app
+  namespace: redisover-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: auth-app
+  template:
+    metadata:
+      labels:
+        app: auth-app
+    spec:
+      containers:
+        - name: app
+          image: redisover-demo:1.0
+          # The image is built locally and loaded into the cluster (kind/minikube),
+          # so do not try to download it from a registry.
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: auth-app-config
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+          # Liveness: if it fails, Kubernetes restarts the container.
+          livenessProbe:
+            httpGet: { path: /healthz, port: 3000 }
+            periodSeconds: 10
+          # Readiness: if it fails, the pod stops receiving traffic (no restart).
+          readinessProbe:
+            httpGet: { path: /readyz, port: 3000 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+# Service: one stable address that balances requests between the 2 replicas.
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-app
+  namespace: redisover-demo
+spec:
+  selector:
+    app: auth-app
+  ports:
+    - port: 80
+      targetPort: 3000

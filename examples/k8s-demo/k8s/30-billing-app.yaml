@@ -1,0 +1,67 @@
+# billing-app: SAME image as auth-app, only the configuration changes.
+# This is the RedisOver idea in practice: N apps, one Redis, no key collisions.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: billing-app-config
+  namespace: redisover-demo
+data:
+  APP_PREFIX: billing-app
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-app
+  namespace: redisover-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: billing-app
+  template:
+    metadata:
+      labels:
+        app: billing-app
+    spec:
+      containers:
+        - name: app
+          image: redisover-demo:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: billing-app-config
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+          livenessProbe:
+            httpGet: { path: /healthz, port: 3000 }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: 3000 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-app
+  namespace: redisover-demo
+spec:
+  selector:
+    app: billing-app
+  ports:
+    - port: 80
+      targetPort: 3000

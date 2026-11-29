@@ -1,0 +1,11 @@
+{
+  "name": "redisover-k8s-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Demo HTTP app using redisover, packaged with Docker and deployed on Kubernetes",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT"
+}

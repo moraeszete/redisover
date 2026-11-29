@@ -231,6 +231,10 @@ Every method accepts keys as a `string` **or** a plain `object` (flattened into 
 
 > Tip: hover any method in your editor — everything is documented with JSDoc, examples included.
 
+## Example: Docker + Kubernetes
+
+[`examples/k8s-demo`](./examples/k8s-demo) runs two apps sharing one Redis, first with Docker Compose and then on Kubernetes (Deployments, StatefulSet, Services, ConfigMaps, Secrets, probes). The step-by-step guide is in Portuguese.
+
 ## Requirements
 
 - Node.js >= 20 (required by ioredis 6)

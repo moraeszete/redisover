@@ -1,0 +1,76 @@
+# The single Redis server shared by every app.
+#
+# Secret: the password. NOTE: stringData in a committed file is only acceptable
+# for a local demo. In a real cluster, create it with `kubectl create secret`
+# or use a tool like Sealed Secrets / External Secrets.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-auth
+  namespace: redisover-demo
+type: Opaque
+stringData:
+  password: troque-esta-senha
+---
+# Service: a stable name ("redis") and IP in front of the pod.
+# Apps connect to redis:6379 and never need to know the pod's real IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: redisover-demo
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+---
+# StatefulSet (instead of Deployment) because Redis keeps data on disk:
+# the pod gets a stable name (redis-0) and its own persistent volume.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: redisover-demo
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          command: ["sh", "-c", "exec redis-server --requirepass \"$REDIS_PASSWORD\" --appendonly yes"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 256Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

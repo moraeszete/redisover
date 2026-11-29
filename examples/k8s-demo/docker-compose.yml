@@ -1,0 +1,46 @@
+# Step 2 of the guide: one Redis + two apps sharing it, on your machine.
+#   docker compose -f examples/k8s-demo/docker-compose.yml up --build
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-troque-esta-senha}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 5s
+      retries: 5
+
+  auth-app:
+    build:
+      context: ../..
+      dockerfile: examples/k8s-demo/Dockerfile
+    image: redisover-demo:1.0
+    environment:
+      APP_PREFIX: auth-app
+      REDIS_HOST: redis # the service name works as a hostname inside the Docker network
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-troque-esta-senha}
+    ports:
+      - "3001:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  billing-app:
+    image: redisover-demo:1.0 # same image, different configuration
+    environment:
+      APP_PREFIX: billing-app
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-troque-esta-senha}
+    ports:
+      - "3002:3000"
+    depends_on:
+      auth-app:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:

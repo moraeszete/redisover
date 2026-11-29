@@ -1,0 +1,6 @@
+# A Namespace is a "folder" inside the cluster: everything in this demo lives
+# in it, and deleting it removes everything at once.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redisover-demo
